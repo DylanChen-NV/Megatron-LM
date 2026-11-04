@@ -382,8 +382,18 @@ class MegatronLiteEngine(BaseEngine):
 
     def optimizer_step(self):
         self._require_initialized()
-        _, grad_norm, _ = self.runtime.optimizer_step(self.handle)
+        success, grad_norm, _ = self.runtime.optimizer_step(self.handle)
+        for policy in self._merged_lora_policies():
+            policy.after_optimizer_step(bool(success))
         return grad_norm
+
+    def _merged_lora_policies(self):
+        """Explicit model feature boundary; unrelated engines take the empty path."""
+        config = self.engine_config.impl_cfg.get('merged_lora')
+        if not config or not config.get('enabled', False):
+            return ()
+        return tuple(m.merged_policy for m in self.module.modules()
+                     if getattr(m, 'merged_policy', None) is not None)
 
     def lr_scheduler_step(self):
         self._require_initialized()
@@ -461,6 +471,7 @@ class MegatronLiteEngine(BaseEngine):
                 result = prepare_adapter_sync(
                     self.runtime.export_weights(self.handle, target='lora'),
                     lora, cfg.num_hidden_layers, version, base,
+                    merged_config=self.engine_config.impl_cfg.get('merged_lora'),
                 )
                 self._ds41_lora_version = version
                 return result
@@ -523,6 +534,9 @@ class MegatronLiteEngine(BaseEngine):
 
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         self._require_initialized()
+        if model and str(device).startswith('cpu'):
+            for policy in self._merged_lora_policies():
+                policy.release_derived()
         if self._release_grads and not model:
             # VERL marks the training boundary with optimizer=True when params stay resident.
             grad = grad or optimizer
@@ -597,6 +611,22 @@ class MegatronLiteEngine(BaseEngine):
                 )
             if save_hf_model:
                 self._save_hf_checkpoint(local_path)
+            policies = self._merged_lora_policies()
+            if policies and save_model:
+                receipt = {
+                    'schema': 1,
+                    'base_manifest_sha256': getattr(self.model_config.hf_config, 'mlite_base_manifest_sha256', ''),
+                    'models': [dict(policy_version=p.epoch.version,
+                                    contract_sha256=p.config.fingerprint(),
+                                    adapter=p.adapter_contract()) for p in policies],
+                }
+                if self._rank == 0:
+                    import json
+
+                    path = os.path.join(local_path, 'merged-lora.json')
+                    with open(path + '.tmp', 'w') as stream:
+                        json.dump(receipt, stream, indent=2)
+                    os.replace(path + '.tmp', path)
             if dist.is_initialized():
                 dist.barrier()
         finally:
@@ -663,6 +693,25 @@ class MegatronLiteEngine(BaseEngine):
         self._require_initialized()
 
         placement_fn, expert_classifier = self._checkpoint_hooks()
+        policies = self._merged_lora_policies()
+        merged_receipt = None
+        if policies:
+            import json
+
+            with open(os.path.join(local_path, 'merged-lora.json')) as stream:
+                merged_receipt = json.load(stream)
+            expected_base = getattr(self.model_config.hf_config, 'mlite_base_manifest_sha256', '')
+            rows = merged_receipt.get('models', [])
+            if (merged_receipt.get('schema') != 1 or not expected_base
+                    or merged_receipt.get('base_manifest_sha256') != expected_base
+                    or len(rows) != len(policies)):
+                raise ValueError('Checkpoint merged policy/base contract mismatch')
+            for policy, row in zip(policies, rows):
+                version = row.get('policy_version')
+                if (row.get('contract_sha256') != policy.config.fingerprint()
+                        or row.get('adapter') != policy.adapter_contract()
+                        or type(version) is not int or version < 0):
+                    raise ValueError('Checkpoint numerical contract or version mismatch')
         # An exclusive-rollout actor is parked on the host right after init (model, optimizer
         # and grads); loading into its released device storage segfaulted in the H2D copy.
         parked = getattr(self, "_exclusive_actor_offloaded", False)
@@ -688,6 +737,9 @@ class MegatronLiteEngine(BaseEngine):
             # Restored parameters invalidate host exports captured before loading.
             self._exclusive_initial_adapter = None
             self._exclusive_adapter_snapshot = None
+            if merged_receipt is not None:
+                for policy, row in zip(policies, merged_receipt['models']):
+                    policy.restore(row['policy_version'])
             scheduler_path = os.path.join(local_path, _LR_SCHEDULER_STATE)
             if self.handle._lr_scheduler is not None and os.path.exists(scheduler_path):
                 state = torch.load(scheduler_path, map_location="cpu", weights_only=False)
@@ -891,7 +943,8 @@ class MegatronLiteEngine(BaseEngine):
         )
         if loss_function is not None or forward_only:
             runtime_loss_fn = self._make_runtime_loss_fn(
-                loss_function, num_micro_batches, reduced_outputs
+                loss_function, num_micro_batches, reduced_outputs,
+                verify_rollout=bool(self.engine_config.verify_rollout_logprob) and not forward_only,
             )
 
         replay_specs = [
@@ -1060,7 +1113,7 @@ class MegatronLiteEngine(BaseEngine):
             output["entropy"] = unpack(self.module, runtime_batch, entropy)
         return output
 
-    def _make_runtime_loss_fn(self, loss_function, num_microbatches: int, output_lst=None):
+    def _make_runtime_loss_fn(self, loss_function, num_microbatches: int, output_lst=None, *, verify_rollout=False):
         loss_fn_ref = None
 
         def _loss_fn(
@@ -1073,6 +1126,16 @@ class MegatronLiteEngine(BaseEngine):
                 raw_output=raw_output, runtime_batch=runtime_batch
             )
             raw_output["_verl_model_output"] = model_output
+            audit = None
+            if verify_rollout:
+                from verl_mlite.logprob_audit import verify_rollout_forward
+
+                logprobs = model_output['log_probs']
+                if not logprobs.requires_grad:
+                    raise RuntimeError('LP audit requires the actual grad-enabled actor forward')
+                audit = verify_rollout_forward(
+                    logprobs, micro_batch['rollout_log_probs'],
+                    micro_batch['response_mask'], micro_batch['input_ids'])
             if loss_function is not None:
                 loss, metrics = loss_function(
                     model_output=model_output,
@@ -1082,6 +1145,10 @@ class MegatronLiteEngine(BaseEngine):
             else:
                 loss = torch.zeros((), device=get_device_id(), dtype=torch.float32)
                 metrics = {}
+
+            if audit is not None:
+                metrics = dict(metrics)
+                metrics.update({'numerics/actual_forward_lp_'+k:v for k,v in audit.items()})
 
             if raw_output.get("mtp_loss") is not None:
                 metrics = dict(metrics)

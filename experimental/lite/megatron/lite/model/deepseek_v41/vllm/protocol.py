@@ -18,6 +18,7 @@ class ImplConfig(native.ImplConfig):
     head_chunk_size: int = 1024
     attention_deterministic_backward: bool = True
     fused_moe_lora: bool = False
+    merged_lora: object = None
 
 
 def validate_impl_cfg_keys(values):
@@ -32,6 +33,7 @@ def validate_impl_cfg_keys(values):
                 "head_chunk_size",
                 "attention_deterministic_backward",
                 "fused_moe_lora",
+                "merged_lora",
             )
         }
     )
@@ -50,6 +52,9 @@ def build_model(model_cfg, *, impl_cfg):
     from pathlib import Path
 
     from .model import DeepseekV41Model
+    from .merge_config import normalize_merge_config
+
+    merge = normalize_merge_config(impl_cfg.merged_lora)
 
     if not isinstance(impl_cfg.head_chunk_size, int) or impl_cfg.head_chunk_size < 0:
         raise ValueError("head_chunk_size must be a nonnegative integer (0 disables chunking)")
@@ -57,6 +62,13 @@ def build_model(model_cfg, *, impl_cfg):
         raise ValueError("attention_core must be 'flashmla' or 'mega'")
 
     from megatron.lite.primitive.modules.lora import normalize_lora_config
+
+    if merge.enabled:
+        lora = normalize_lora_config(impl_cfg.lora)
+        if not lora.enabled or lora.dropout != 0:
+            raise ValueError('Merged LoRA requires active adapters with zero dropout')
+        if impl_cfg.head_dtype != 'float32':
+            raise ValueError('Merged LoRA bitwise validation requires native FP32 logprobs')
 
     if impl_cfg.attention_core == "mega" and normalize_lora_config(impl_cfg.lora).enabled:
         raise NotImplementedError("LoRA currently requires attention_core='flashmla'")

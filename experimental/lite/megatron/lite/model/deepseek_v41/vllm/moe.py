@@ -505,6 +505,11 @@ class MegaMoE(MoELayer):
         return out.reshape_as(hidden_states), None
 
     def _lora_forward(self, hidden_states, input_ids):
+        state = getattr(self, '_merged_lora_state', None)
+        if state is not None and state.is_active():
+            from .merged_lora.moe import forward
+
+            return forward(state, self, hidden_states, input_ids)
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         group, rank = self.ep_group, self.ep_group.rank()
         expected = list(range(rank * self.num_local_experts, (rank + 1) * self.num_local_experts))

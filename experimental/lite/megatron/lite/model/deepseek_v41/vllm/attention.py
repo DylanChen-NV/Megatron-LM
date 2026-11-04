@@ -435,6 +435,11 @@ class _FP8OutputProjection(torch.autograd.Function):
 
 
 def _projections(attention, x, row_perm=None):
+    state = getattr(attention, '_merged_lora_state', None)
+    if state is not None and state.is_active():
+        from .merged_lora.attention import inputs
+
+        return inputs(state, attention, x, row_perm=row_perm)
     raw = linear(
         x, (attention.linear_q_down_proj.weight, attention.linear_kv_proj.weight), fp8=True
     )
@@ -789,6 +794,11 @@ def swa_forward(
 def output_projection(attention, out, positions, rope_cache, emit=None):
     """wo_a/wo_b over all THD rows at once: both are row-wise, so batching documents
     keeps every output row's bits and encodes each weight once per layer call."""
+    state = getattr(attention, '_merged_lora_state', None)
+    if state is not None and state.is_active():
+        from .merged_lora.attention import output
+
+        return output(state, attention, out, positions, rope_cache, emit)
     emit = emit or (lambda name, value: None)
     weight = attention.linear_o_group_proj
     groups = attention.config.o_groups

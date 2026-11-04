@@ -38,6 +38,7 @@ class MegatronLiteEngineConfig(EngineConfig):
     grad_offload: bool = False
     exclusive_rollout: bool = False
     load_hf_weights: bool = True
+    verify_rollout_logprob: bool = False
     impl_cfg: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

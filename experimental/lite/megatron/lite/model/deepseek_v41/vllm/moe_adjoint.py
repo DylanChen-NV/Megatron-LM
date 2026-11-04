@@ -128,17 +128,20 @@ def _counts(per_expert, group):
     return torch.cat((per_expert, received)).cpu().view(2, world, -1)
 
 
-def _expert_rows(codes, scale, grad, score, xa, splits, base, lora, limit):
+def _expert_rows(codes, scale, grad, score, xa, splits, base, lora, limit, *, forward_fc1=None):
     """Closed-form VJP of the replayed per-row expert graph, all local experts grouped.
 
     ``base`` is the stacked native (codes, scales) for FC1 and FC2; ``lora`` is None or
     (scaled gate/up B [L, 2I, r], down A [L, r, I], scaled down B [H, r]). Returns
     BF16 dX, FP32 dscore, BF16 d shrink and the raw low-rank gradients."""
     w1, w2 = base
-    fc1 = _fc1_base(codes, scale, w1, splits)
+    # Merged forward evaluates nonlinearities at its quantized FC1 weights,
+    # while the BF16 STE adjoint retains the same original-base + factor VJP.
+    fc1 = _fc1_base(codes, scale, w1 if forward_fc1 is None else forward_fc1, splits)
     if lora is not None:
         b1, a2, b2 = lora
-        fc1 = (fc1 + _gmm(xa, b1.transpose(-1, -2), splits)).bfloat16()
+        if forward_fc1 is None:
+            fc1 = (fc1 + _gmm(xa, b1.transpose(-1, -2), splits)).bfloat16()
     hidden = _activation(fc1, score, limit)
     # Decode one operand at a time, only for this call; freed before the next.
     dact = _gmm(grad, _decoded(w2), splits).float()
@@ -158,7 +161,7 @@ def _expert_rows(codes, scale, grad, score, xa, splits, base, lora, limit):
     return dx, dscore.flatten().float(), dxa, (db1, da2, db2)
 
 
-def routed_adjoint(x, scores, ids, grad, fc1, fc2, lora, limit, group, overlap=None):
+def routed_adjoint(x, scores, ids, grad, fc1, fc2, lora, limit, group, overlap=None, *, forward_fc1=None):
     """Routed experts' VJP for source rows ``x`` with top-k ``ids``/``scores``.
 
     ``lora`` is None or the SharedOuterExpertLoRA owner. Returns FP32 dX and dscore,
@@ -231,6 +234,7 @@ def routed_adjoint(x, scores, ids, grad, fc1, fc2, lora, limit, group, overlap=N
             base,
             factors,
             limit,
+            forward_fc1=forward_fc1,
         )
     else:
         dx = r_grad.new_empty((0, hidden))

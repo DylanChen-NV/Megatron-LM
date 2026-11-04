@@ -72,10 +72,25 @@ class DeepseekV41Model(NativeModel):
         from .lora import prepare_scaled_b
 
         prepare_scaled_b(self)
+        from .merge_config import normalize_merge_config
+
+        merge = normalize_merge_config(getattr(self.impl, 'merged_lora', None))
+        self.merged_policy = None
+        if merge.enabled:
+            from megatron.lite.primitive.modules.lora import normalize_lora_config
+            from .merged_lora.policy import MergedPolicy
+
+            lora = normalize_lora_config(self.impl.lora)
+            if not lora.enabled:
+                raise ValueError('Merged LoRA requires enabled LoRA adapters')
+            self.merged_policy = MergedPolicy(self, lora, merge)
 
     def _apply(self, fn, recurse=True):
         from .lora import invalidate_scaled_b, prepare_scaled_b
 
+        policy = getattr(self, 'merged_policy', None)
+        if policy is not None:
+            policy.release_derived()
         invalidate_scaled_b(self, release=True)
         result = super()._apply(fn, recurse=recurse)
         prepare_scaled_b(self)
@@ -85,6 +100,8 @@ class DeepseekV41Model(NativeModel):
         # Keep the module pipeline, but publish buckets also for functional
         # mHC/expert reads which bypass their owning leaf module's pre-hook.
         ensure_params_ready(self.parameters())
+        if self.merged_policy is not None:
+            self.merged_policy.prepare()
         from .weights import clear
 
         clear(enabled=torch.is_grad_enabled())  # inference does not retain cross-layer encodings

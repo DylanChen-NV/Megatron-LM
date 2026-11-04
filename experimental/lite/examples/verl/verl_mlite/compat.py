@@ -1547,18 +1547,10 @@ def _patch_vllm_rollout_sleep_level() -> bool:
     original_wake = getattr(cls, "wake_up", None)
 
     def adapter_mode(self):
-        if not (
-            self.lora_as_adapter
-            and getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v41"
-        ):
-            return None
-        custom = getattr(getattr(self, "config", None), "custom", None) or {}
-        mode = custom.get("ds41_lora_sleep_mode", "kv_only")
-        if mode not in ("kv_only", "weights_cpu", "weights_reload", "weights_image"):
-            raise ValueError(
-                "DS4.1 LoRA sleep mode must be kv_only, weights_cpu, weights_reload or weights_image"
-            )
-        return mode
+        from .rollout.ds41_policy import lora_sleep_mode
+
+        custom = getattr(getattr(self, "config", None), "custom", None)
+        return lora_sleep_mode(self.model_config, custom, lora_as_adapter=self.lora_as_adapter)
 
     def image_args(self):
         # Node-local directory, bounce chunk, reader threads per rank, post-restore checksum,

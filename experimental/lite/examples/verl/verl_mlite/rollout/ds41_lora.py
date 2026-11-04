@@ -74,7 +74,7 @@ def _snapshot_bucket(weights):
     }
 
 
-def prepare_adapter_sync(weights, cfg, num_layers, version, base_manifest_sha256):
+def prepare_adapter_sync(weights, cfg, num_layers, version, base_manifest_sha256, *, merged_config=None):
     from megatron.lite.model.deepseek_v41.vllm.lora import serving_targets
     from megatron.lite.primitive.modules.lora import normalize_lora_config
 
@@ -105,6 +105,15 @@ def prepare_adapter_sync(weights, cfg, num_layers, version, base_manifest_sha256
         target_modules=list(serving_targets(cfg, num_layers)),
         _mlite_ds41=dict(manifest=manifest, sha256=_sha(manifest)),
     )
+    if merged_config is not None:
+        from megatron.lite.model.deepseek_v41.vllm.merge_config import canonical_scale, normalize_merge_config
+
+        merged = normalize_merge_config(merged_config)
+        if merged.enabled:
+            config['_mlite_merged'] = dict(
+                enabled=True, quantization=merged.quantization, backward=merged.backward,
+                block_rows=merged.block_rows, contract_sha256=merged.fingerprint(),
+                scale=canonical_scale(cfg.rank, cfg.alpha))
     return iter(sorted(tensors.items())), config
 
 
@@ -154,6 +163,15 @@ def receive_adapter(receiver, model_runner, config):
         raise ValueError('Adapter policy versions must advance once per publication')
     if not terminal or _entries(tensors) != manifest['tensors']:
         raise ValueError('Partial or corrupt adapter publication')
+    if config.get('_mlite_merged', {}).get('enabled'):
+        from megatron.lite.model.deepseek_v41.vllm.merged_lora.serving import install_merged_adapter
+
+        measurement = install_merged_adapter(model_runner, tensors, config, manifest)
+        ack = dict(policy_version=version, manifest_sha256=header['sha256'],
+                   base_manifest_sha256=expected_base, mode='merged_native_weights',
+                   merge_measurement=measurement, finished=True, staging_current=len(tensors))
+        model_runner._mlite_ds41_adapter_ack = ack
+        return ack
     from verl.workers.rollout.vllm_rollout.utils import (
         VLLM_LORA_INT_ID,
         VLLM_LORA_NAME,
