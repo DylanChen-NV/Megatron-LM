@@ -61,6 +61,19 @@ def canonical_scale(rank, alpha, observed=None):
     return value
 
 
+def publication_version(versions, requested=None):
+    """Publish the restored optimizer epoch, not a fresh process's RPC count."""
+    values = list(versions)
+    if not values or any(type(v) is not int or v < 0 for v in values):
+        raise ValueError('Publication requires explicit nonnegative model policy epochs')
+    if len(set(values)) != 1:
+        raise ValueError('Model chunks disagree on the merged policy epoch')
+    version = values[0]
+    if requested is not None and (type(requested) is not int or requested != version):
+        raise ValueError('Requested publication version differs from the actual merged policy epoch')
+    return version
+
+
 class PolicyEpoch:
     """Model-owned cache epoch; only a successful update advances policy weights.
 

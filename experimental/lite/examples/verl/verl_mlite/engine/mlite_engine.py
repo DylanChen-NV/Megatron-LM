@@ -466,6 +466,12 @@ class MegatronLiteEngine(BaseEngine):
                 if kwargs.get('base_sync_done') is False:
                     raise ValueError('DS4.1 LoRA rollout must load the frozen release base first')
                 version = kwargs.get('policy_version', getattr(self, '_ds41_lora_version', -1) + 1)
+                policies = self._merged_lora_policies()
+                if policies:
+                    from megatron.lite.model.deepseek_v41.vllm.merge_config import publication_version
+
+                    version = publication_version([p.epoch.version for p in policies],
+                                                  kwargs.get('policy_version'))
                 cfg = self.handle._extras['model_cfg']
                 base = getattr(self.model_config.hf_config, 'mlite_base_manifest_sha256', '')
                 result = prepare_adapter_sync(
