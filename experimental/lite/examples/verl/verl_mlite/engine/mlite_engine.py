@@ -948,10 +948,12 @@ class MegatronLiteEngine(BaseEngine):
             else None
         )
         if loss_function is not None or forward_only:
-            runtime_loss_fn = self._make_runtime_loss_fn(
-                loss_function, num_micro_batches, reduced_outputs,
-                verify_rollout=bool(self.engine_config.verify_rollout_logprob) and not forward_only,
-            )
+            from verl_mlite.logprob_audit import forward_audit_scope
+
+            with forward_audit_scope(bool(self.engine_config.verify_rollout_logprob) and not forward_only):
+                runtime_loss_fn = self._make_runtime_loss_fn(
+                    loss_function, num_micro_batches, reduced_outputs,
+                )
 
         replay_specs = [
             runtime_batch.routed_experts is not None
@@ -1119,7 +1121,10 @@ class MegatronLiteEngine(BaseEngine):
             output["entropy"] = unpack(self.module, runtime_batch, entropy)
         return output
 
-    def _make_runtime_loss_fn(self, loss_function, num_microbatches: int, output_lst=None, *, verify_rollout=False):
+    def _make_runtime_loss_fn(self, loss_function, num_microbatches: int, output_lst=None):
+        from verl_mlite.logprob_audit import forward_audit_enabled
+
+        verify_rollout = forward_audit_enabled()
         loss_fn_ref = None
 
         def _loss_fn(

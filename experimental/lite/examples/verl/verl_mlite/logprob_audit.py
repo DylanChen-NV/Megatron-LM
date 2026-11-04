@@ -1,6 +1,27 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Independent actual-forward FP32 LP check, without changing old-LP or loss."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import torch
+
+
+_FORWARD_AUDIT = ContextVar('mlite_actual_forward_lp_audit', default=False)
+
+
+@contextmanager
+def forward_audit_scope(enabled):
+    """Capture per-call policy without extending legacy loss-factory signatures."""
+    if type(enabled) is not bool:
+        raise TypeError('Forward audit scope requires an explicit boolean')
+    token = _FORWARD_AUDIT.set(enabled)
+    try:
+        yield
+    finally:
+        _FORWARD_AUDIT.reset(token)
+
+
+def forward_audit_enabled():
+    return _FORWARD_AUDIT.get()
 
 
 def _rows(value, name):
