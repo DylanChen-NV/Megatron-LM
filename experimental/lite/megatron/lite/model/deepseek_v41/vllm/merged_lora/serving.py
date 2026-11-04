@@ -43,6 +43,8 @@ def install_merged_adapter(runner, tensors, config, manifest):
     peft = dict(r=config['r'], lora_alpha=config['lora_alpha'], scale=observed_scale)
     measurement = writer.publish(tensors, peft, manifest['policy_version'])
     torch.cuda.synchronize()
+    writer.bind_publication(manifest['base_manifest_sha256'], config['_mlite_ds41']['sha256'],
+                            declared_contract)
     tensors.clear()
     return measurement
 
@@ -74,6 +76,8 @@ class Writer:
         if len(self.modified_names) != len(self.layer_ids) * 16:
             raise ValueError('Unexpected native mutable-parameter inventory')
         self.last_receipt = None
+        self._published = None
+        self._published_pointers = None
 
     def tensor(self, name):
         filename = self.index[name]
@@ -141,6 +145,8 @@ class Writer:
         if torch.backends.cuda.matmul.allow_tf32:
             raise RuntimeError('Canonical merge requires TF32 off')
         scale = canonical_scale(config['r'], config['lora_alpha'], config.get('scale'))
+        # A failed partial write invalidates the old attestation as well.
+        self.last_receipt, self._published = None, None
         gpu = {}
         def factor(name):
             if name not in gpu:
@@ -224,6 +230,8 @@ class Writer:
                  for name, p in self.model.named_parameters() if not p.is_meta}
         if pointers != after:
             raise RuntimeError('Native publication changed CUDA Graph parameter storage')
+        self._published_pointers = {name: value for name, value in after.items()
+                                    if name in self.modified_names}
         self.version = version
         self.last_receipt = dict(policy_version=version, merge_and_pack_wall_s=time.perf_counter()-started,
             attention_projections=projected, routed_experts=experts_written,
@@ -239,7 +247,26 @@ class Writer:
         self.handles = ExitStack()
         return self.last_receipt
 
+    def bind_publication(self, base_sha256, manifest_sha256, contract_sha256):
+        if self.last_receipt is None or self.last_receipt['policy_version'] != self.version:
+            raise RuntimeError('Cannot attest an incomplete merged publication')
+        self._published = dict(mode='merged_native_weights', policy_version=self.version,
+            base_manifest_sha256=base_sha256, manifest_sha256=manifest_sha256,
+            contract_sha256=contract_sha256,
+            native_address_check=self.last_receipt['native_address_check'])
+
+    def active_policy(self):
+        if self._published is None:
+            return None
+        current = {name: (p.data_ptr(), p.shape, p.stride(), p.dtype)
+                   for name, p in self.model.named_parameters() if name in self.modified_names}
+        if current != self._published_pointers or self.version != self._published['policy_version']:
+            raise RuntimeError('Active merged policy storage/version changed')
+        return dict(self._published)
+
     def restore(self):
         """A checkpoint restore explicitly resets publication ordering."""
         self.version = None
         self.last_receipt = None
+        self._published = None
+        self._published_pointers = None

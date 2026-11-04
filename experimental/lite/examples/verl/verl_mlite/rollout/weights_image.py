@@ -187,6 +187,9 @@ def dump(worker, directory, chunk_bytes, host_bytes):
 
 def restore(worker, directory, chunk_bytes, readers, verify):
     """Read this rank's image back into the freshly mapped weights pool; returns a receipt."""
+    from .policy_state import invalidate_merged_policy
+
+    invalidate_merged_policy(worker.model_runner)
     started = time.monotonic()
     image, manifest = _paths(worker, directory)
     with open(manifest) as f:

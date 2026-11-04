@@ -169,6 +169,7 @@ def receive_adapter(receiver, model_runner, config):
         measurement = install_merged_adapter(model_runner, tensors, config, manifest)
         ack = dict(policy_version=version, manifest_sha256=header['sha256'],
                    base_manifest_sha256=expected_base, mode='merged_native_weights',
+                   contract_sha256=config['_mlite_merged']['contract_sha256'],
                    merge_measurement=measurement, finished=True, staging_current=len(tensors))
         model_runner._mlite_ds41_adapter_ack = ack
         return ack
