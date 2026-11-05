@@ -11,7 +11,7 @@ import re
 
 import torch
 
-from .core import NativeCodec, PackedWeight, merge_into
+from .core import NativeCodec, PackedWeight, canonical_fp32_merge, merge_into
 from ..merge_config import canonical_scale
 from ..merge_config import normalize_merge_config
 
@@ -137,6 +137,7 @@ class Writer:
         layer.weight_scale.copy_(scales)
 
     @torch.inference_mode()
+    @canonical_fp32_merge()
     def publish(self, tensors, config, version):
         if self.version is not None and version not in (self.version, self.version + 1):
             raise ValueError('Merged rollout needs monotonic versions or explicit restore')

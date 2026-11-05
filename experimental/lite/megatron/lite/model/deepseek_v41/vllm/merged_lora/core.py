@@ -5,9 +5,33 @@ provided by the pinned runtime, so this file does not duplicate quantizer rules.
 """
 import time
 import math
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
+
+
+_MERGE_MATH_LOCK = threading.RLock()
+
+
+@contextmanager
+def canonical_fp32_merge():
+    """Use the existing IEEE FP32 BA contract and restore the caller's mode.
+
+    Trainer and publisher call this only at their serialized preparation /
+    weight-publication boundaries. The lock serializes cooperating merge
+    callers; Torch's process-wide setting is not a thread-local precision API.
+    Preserve the full precision mode, including ``medium`` rather than only
+    allow_tf32, so nested calls and exceptional exits do not change the runtime.
+    """
+    with _MERGE_MATH_LOCK:
+        previous = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision('highest')
+        try:
+            yield
+        finally:
+            torch.set_float32_matmul_precision(previous)
 
 
 @dataclass(frozen=True)
@@ -103,11 +127,12 @@ def fast_merge_eligible(base, a, b, destination):
 
 
 @torch.no_grad()
+@canonical_fp32_merge()
 def merge_into(base, a, b, scale, destination, codec=None, block_rows=256):
     """Build one matrix from its immutable original, with bounded FP32 scratch.
 
-    Fixed output-row chunking is shared by trainer and rollout. TF32 must be
-    disabled by runtime setup; never silently inherit a faster merge arithmetic.
+    Fixed output-row chunking is shared by trainer and rollout. This scoped
+    boundary disables TF32 for merge and restores the surrounding runtime mode.
     """
     validate_merge(base, a, b, scale, destination, block_rows)
     codec = codec or NativeCodec(base.kind)
