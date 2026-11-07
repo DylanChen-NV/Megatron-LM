@@ -150,8 +150,11 @@ def merge_into(base, a, b, scale, destination, codec=None, block_rows=256):
 
 class MergeCache:
     """Explicit version cache; storage survives refresh for CUDA Graph consumers."""
-    def __init__(self, codec=None, block_rows=256):
+    def __init__(self, codec=None, block_rows=256, implementation='reference'):
+        if implementation not in ('reference', 'triton_exact'):
+            raise ValueError('Unknown merged-cache implementation')
         self.codec, self.block_rows = codec, block_rows
+        self.implementation = implementation
         self.weight = None
         self.version = None
         self.factor_stamp = None
@@ -185,13 +188,17 @@ class MergeCache:
         # A failed refresh may have written part of the persistent storage. Never
         # let a later call mistake that partial payload for the previous version.
         self.version, self.factor_stamp = None, None
-        merge_into(base, a, b, scale, self.weight, self.codec, self.block_rows)
+        implementation = merge_into
+        if self.implementation == 'triton_exact':
+            from .fast_ptq import merge_into as implementation
+        implementation(base, a, b, scale, self.weight, self.codec, self.block_rows)
         if a.is_cuda:
             self.ready = self.ready or torch.cuda.Event()
             self.ready.record(torch.cuda.current_stream(a.device))
         self.version, self.factor_stamp = version, stamp
         self.build_count += 1
         self.receipts.append({'version': version, 'build_count': self.build_count,
+                              'implementation': self.implementation,
                               'enqueue_wall_s': time.monotonic() - started,
                               'codes_bytes': self.weight.codes.numel() * self.weight.codes.element_size(),
                               'scales_bytes': self.weight.scales.numel() * self.weight.scales.element_size()})

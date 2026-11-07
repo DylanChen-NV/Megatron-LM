@@ -36,24 +36,44 @@ def install_merged_adapter(runner, tensors, config, manifest):
     checkpoint = Path(runner.vllm_config.model_config.model)
     writer = getattr(runner, '_mlite_merged_writer', None)
     if writer is None:
-        writer = Writer(runner.model, checkpoint, runner.device, layer_ids=layer_ids)
+        writer = Writer(runner.model, checkpoint, runner.device, layer_ids=layer_ids,
+                        publish_implementation=contract.publish_implementation)
         runner._mlite_merged_writer = writer
     elif writer.checkpoint != checkpoint or writer.layer_ids != tuple(sorted(layer_ids)):
         raise ValueError('Merged serving base/targets changed without rebuilding the model')
+    if writer.publish_implementation != contract.publish_implementation:
+        raise ValueError('Merged publisher implementation changed during serving')
     peft = dict(r=config['r'], lora_alpha=config['lora_alpha'], scale=observed_scale)
+    validation = None
+    if contract.validate_native_publish_once and not getattr(writer, '_native_validation_done', False):
+        from .publication_validation import validate_nonzero_publication
+
+        validation = validate_nonzero_publication(writer, tensors, peft, manifest['policy_version'])
     measurement = writer.publish(tensors, peft, manifest['policy_version'])
     torch.cuda.synchronize()
+    if validation is not None:
+        measurement['native_publication_validation'] = validation
     writer.bind_publication(manifest['base_manifest_sha256'], config['_mlite_ds41']['sha256'],
                             declared_contract)
+    if contract.publish_report_dir is not None:
+        from .publication_validation import persist_receipt
+
+        persist_receipt(contract.publish_report_dir, writer, measurement,
+                        manifest_sha256=config['_mlite_ds41']['sha256'],
+                        base_manifest_sha256=manifest['base_manifest_sha256'],
+                        contract_sha256=declared_contract)
     tensors.clear()
     return measurement
 
 
 class Writer:
-    def __init__(self, model, checkpoint, device, *, layer_ids):
+    def __init__(self, model, checkpoint, device, *, layer_ids, publish_implementation='reference'):
         from safetensors import safe_open
         text = getattr(model, 'language_model', model)
         self.model = model
+        if publish_implementation not in ('reference', 'triton_exact'):
+            raise ValueError('Unknown merged publisher implementation')
+        self.publish_implementation = publish_implementation
         self.layers = text.model.layers
         self.layer_ids = tuple(sorted(set(layer_ids)))
         if (not self.layer_ids or any(type(i) is not int or i < 0 or i >= len(self.layers)
@@ -110,7 +130,10 @@ class Writer:
                             base.kind, base.shape)
         destination = PackedWeight(torch.empty_like(base.codes), torch.empty_like(base.scales),
                                    base.kind, base.shape)
-        merge_into(base, a, b, scale, destination, NativeCodec(base.kind), block_rows=256)
+        implementation = merge_into
+        if self.publish_implementation == 'triton_exact':
+            from .fast_ptq import merge_into as implementation
+        implementation(base, a, b, scale, destination, NativeCodec(base.kind), block_rows=256)
         return destination
 
     def dense(self, layer, packed):
@@ -235,6 +258,7 @@ class Writer:
                                     if name in self.modified_names}
         self.version = version
         self.last_receipt = dict(policy_version=version, merge_and_pack_wall_s=time.perf_counter()-started,
+            publish_implementation=self.publish_implementation,
             attention_projections=projected, routed_experts=experts_written,
             gpu_factor_bytes=sum(t.numel()*t.element_size() for t in gpu.values()),
             peak_layer_host_base_tensor_bytes=peak_host_base_tensor_bytes,

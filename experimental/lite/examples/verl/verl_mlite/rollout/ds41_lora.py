@@ -113,6 +113,10 @@ def prepare_adapter_sync(weights, cfg, num_layers, version, base_manifest_sha256
             config['_mlite_merged'] = dict(
                 enabled=True, quantization=merged.quantization, backward=merged.backward,
                 block_rows=merged.block_rows, contract_sha256=merged.fingerprint(),
+                publish_implementation=merged.publish_implementation,
+                prepare_implementation=merged.prepare_implementation,
+                validate_native_publish_once=merged.validate_native_publish_once,
+                publish_report_dir=merged.publish_report_dir,
                 scale=canonical_scale(cfg.rank, cfg.alpha))
     return iter(sorted(tensors.items())), config
 

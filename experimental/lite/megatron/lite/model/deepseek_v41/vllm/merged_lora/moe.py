@@ -23,7 +23,7 @@ def _fence(state, value):
 
 
 class MoEState:
-    def __init__(self, owner, *, sync_native=True):
+    def __init__(self, owner, *, sync_native=True, prepare_implementation='reference'):
         self.owner, self.version, self.native = owner, None, None
         self.sync_native = bool(sync_native)
         self.fence_calls, self.fence_wait_wall_s = 0, 0.
@@ -33,19 +33,19 @@ class MoEState:
         fc2 = [getattr(owner.experts.linear_fc2, 'weight%d' % i)
                for i in range(owner.num_local_experts)]
         self.up = FusedProjection(tuple(
-            Slice(base_payload(w), lora.fc1_lora_a, b, float(lora.scale), MergeCache())
+            Slice(base_payload(w), lora.fc1_lora_a, b, float(lora.scale), MergeCache(implementation=prepare_implementation))
             for w, b in zip(fc1, lora.per_expert(lora.fc1_lora_b))))
         self.down = FusedProjection(tuple(
-            Slice(base_payload(w), a, lora.fc2_lora_b, float(lora.scale), MergeCache())
+            Slice(base_payload(w), a, lora.fc2_lora_b, float(lora.scale), MergeCache(implementation=prepare_implementation))
             for w, a in zip(fc2, lora.per_expert(lora.fc2_lora_a))))
         shared = owner.shared_experts
         if shared is None:
             raise NotImplementedError('This frozen DS4.1 contract has one shared expert')
         width = shared.linear_fc1.weight.shape[0] // 2
         self.shared_up = FusedProjection((
-            projection_slice(shared.linear_fc1.weight, shared.w1_lora, rows=(0, width)),
-            projection_slice(shared.linear_fc1.weight, shared.w3_lora, rows=(width, 2*width))))
-        self.shared_down = FusedProjection((projection_slice(shared.linear_fc2.weight, shared.w2_lora),))
+            projection_slice(shared.linear_fc1.weight, shared.w1_lora, rows=(0, width),prepare_implementation=prepare_implementation),
+            projection_slice(shared.linear_fc1.weight, shared.w3_lora, rows=(width, 2*width),prepare_implementation=prepare_implementation)))
+        self.shared_down = FusedProjection((projection_slice(shared.linear_fc2.weight, shared.w2_lora,prepare_implementation=prepare_implementation),))
         self.projections = (self.up, self.down, self.shared_up, self.shared_down)
         self._factors, seen = [], set()
         for p in self.projections:

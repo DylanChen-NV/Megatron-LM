@@ -10,6 +10,7 @@ from collections.abc import Mapping
 import hashlib
 import json
 import math
+from pathlib import PurePath
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,10 @@ class MergeConfig:
     quantization: str = 'native_ptq'
     backward: str = 'bf16_identity_ste'
     block_rows: int = 256
+    publish_implementation: str = 'reference'
+    prepare_implementation: str = 'reference'
+    validate_native_publish_once: bool = False
+    publish_report_dir: str | None = None
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
@@ -28,6 +33,19 @@ class MergeConfig:
             raise ValueError('Merged LoRA requires the explicit BF16 identity-STE adjoint')
         if type(self.block_rows) is not int or self.block_rows != 256:
             raise ValueError('Canonical FP32 BA uses fixed 256-row chunks')
+        if self.publish_implementation not in ('reference', 'triton_exact'):
+            raise ValueError('Unknown merged publisher implementation')
+        if self.prepare_implementation not in ('reference', 'triton_exact'):
+            raise ValueError('Unknown merged training-prepare implementation')
+        if type(self.validate_native_publish_once) is not bool:
+            raise TypeError('validate_native_publish_once must be a boolean')
+        if self.validate_native_publish_once and self.publish_implementation != 'triton_exact':
+            raise ValueError('Native A/B validation requires the triton_exact candidate')
+        if self.publish_report_dir is not None and (not isinstance(self.publish_report_dir, str)
+                                                   or not PurePath(self.publish_report_dir).is_absolute()):
+            raise ValueError('publish_report_dir must be an explicit absolute path')
+        if self.validate_native_publish_once and self.publish_report_dir is None:
+            raise ValueError('Native A/B validation requires a persistent report directory')
 
     def fingerprint(self):
         payload = dict(schema=1, quantization=self.quantization, backward=self.backward,

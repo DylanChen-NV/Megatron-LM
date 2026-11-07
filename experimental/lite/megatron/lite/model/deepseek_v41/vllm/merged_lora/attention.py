@@ -17,30 +17,32 @@ def base_payload(weight):
     return PackedWeight(weight.codes, weight.scale, weight.kind, tuple(weight.shape))
 
 
-def projection_slice(weight, adapter, rows=None, group=None):
+def projection_slice(weight, adapter, rows=None, group=None, *, prepare_implementation='reference'):
     base = base_payload(weight)
     if rows is not None:
         base = _slice_rows(base, *rows)
     a, b = adapter.lora_a, adapter.lora_b
     if group is not None:
         a, b = a[group], b[group]
-    return Slice(base, a, b, float(adapter.scale), MergeCache())
+    return Slice(base, a, b, float(adapter.scale), MergeCache(implementation=prepare_implementation))
 
 
 class AttentionState:
-    def __init__(self, attention):
+    def __init__(self, attention, *, prepare_implementation='reference'):
         self.attention = attention
         self.version = None
         qa, kv, qb, oa, ob = [getattr(attention, name + '_lora')
                               for name in ('wq_a', 'wkv', 'wq_b', 'wo_a', 'wo_b')]
-        self.qkv = FusedProjection((projection_slice(attention.linear_q_down_proj.weight, qa),
-                                    projection_slice(attention.linear_kv_proj.weight, kv)))
-        self.qb = FusedProjection((projection_slice(attention.linear_q_up_proj.weight, qb),))
-        self.ob = FusedProjection((projection_slice(attention.linear_proj.weight, ob),))
+        def projection(weight,adapter,**kwargs):
+            return projection_slice(weight,adapter,prepare_implementation=prepare_implementation,**kwargs)
+        self.qkv = FusedProjection((projection(attention.linear_q_down_proj.weight, qa),
+                                    projection(attention.linear_kv_proj.weight, kv)))
+        self.qb = FusedProjection((projection(attention.linear_q_up_proj.weight, qb),))
+        self.ob = FusedProjection((projection(attention.linear_proj.weight, ob),))
         groups = oa.lora_a.shape[0]
         rows = attention.linear_o_group_proj.shape[0] // groups
         self.oa = FusedProjection(tuple(
-            projection_slice(attention.linear_o_group_proj, oa,
+            projection(attention.linear_o_group_proj, oa,
                              rows=(g * rows, (g + 1) * rows), group=g)
             for g in range(groups)))
 

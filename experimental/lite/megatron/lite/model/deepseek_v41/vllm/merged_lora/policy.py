@@ -36,7 +36,7 @@ class MergedPolicy:
                 if any(active):
                     if not all(active):
                         raise NotImplementedError('Initial merged attention requires all five projection targets')
-                    state = AttentionState(attention)
+                    state = AttentionState(attention, prepare_implementation=self.config.prepare_implementation)
                     attached.append((attention, state))
                 owner = block.ffn
                 shared = owner.shared_experts
@@ -45,7 +45,7 @@ class MergedPolicy:
                 if routed is not None or any(shared_active):
                     if routed is None or not all(shared_active):
                         raise NotImplementedError('Initial merged MoE requires routed and all shared expert targets')
-                    attached.append((owner, MoEState(owner)))
+                    attached.append((owner, MoEState(owner, prepare_implementation=self.config.prepare_implementation)))
             if not attached:
                 raise ValueError('Merged policy selected but no supported adapters were found')
         except Exception:
