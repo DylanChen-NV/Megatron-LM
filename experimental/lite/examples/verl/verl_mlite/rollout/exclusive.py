@@ -21,6 +21,39 @@ def guard(ok, name, report):
     print('MLITE_EXCLUSIVE_GUARD_WARN ' + json.dumps(dict(guard=name, **report)), flush=True)
 
 
+def _tensor_version(value):
+    try:
+        return value._version
+    except RuntimeError:
+        # Inference tensors have no version counter. Report this limitation;
+        # model-declared immutability and real actor/rollout LP audits still apply.
+        return None
+
+
+def retained_static_storage(engine):
+    """Validate retained references and report unique actual CUDA storage bytes.
+
+    A version check catches ordinary Torch in-place mutations, not arbitrary
+    external CUDA writes. This is bookkeeping, not a substitute for LP parity.
+    """
+    storages = {}
+    entries = getattr(engine, '_exclusive_retained_static', ())
+    unversioned = 0
+    for module, name, original, version in entries:
+        value = getattr(module, name)
+        if value is not original or not value.is_cuda or value.requires_grad:
+            raise RuntimeError('Retained static Tensor reference/device/grad changed: ' + name)
+        current = _tensor_version(value)
+        if current != version:
+            raise RuntimeError('Retained static Tensor version changed: ' + name)
+        unversioned += current is None
+        storage = value.untyped_storage()
+        storages[(str(value.device), storage.data_ptr())] = storage.nbytes()
+    return dict(retained_static_cuda_bytes=sum(storages.values()),
+        retained_static_tensor_references=len(entries), retained_static_storages=len(storages),
+        retained_static_unversioned_references=unversioned)
+
+
 def record(engine, phase):
     if not torch.cuda.is_available():
         return
@@ -50,6 +83,9 @@ def record(engine, phase):
     # allocator. Do not claim an unsupported split between individual libraries.
     report['non_torch_unclassified_bytes'] = max(0, process_bytes - report['reserved_bytes'])
     report['torch_inactive_reserved_bytes'] = report['reserved_bytes'] - allocated
+    static = retained_static_storage(engine)
+    report.update(static)
+    retained = static['retained_static_cuda_bytes']
     # Full-model rollout measured ~117 GiB; conservatively reserve 128 GiB.
     # Keep 16 GiB genuinely free even with actor's native process buffers.
     rollout_budget = 128 * 2**30
@@ -58,8 +94,11 @@ def record(engine, phase):
     report['required_free_margin_bytes'] = margin
     print('MLITE_EXCLUSIVE_ACTOR ' + json.dumps(report), flush=True)
     if phase == 'before_rollout_wake':
-        guard(process_bytes <= 16 * 2**30, 'ACTOR_PROCESS_RESIDENCY_ABOVE_16GIB', report)
-        guard(allocated <= 4 * 2**30, 'ACTOR_GPU_RESIDENCY_ABOVE_4GIB', report)
+        process_guard = 'ACTOR_NONSTATIC_PROCESS_RESIDENCY_ABOVE_16GIB' if retained else 'ACTOR_PROCESS_RESIDENCY_ABOVE_16GIB'
+        allocation_guard = 'ACTOR_NONSTATIC_GPU_RESIDENCY_ABOVE_4GIB' if retained else 'ACTOR_GPU_RESIDENCY_ABOVE_4GIB'
+        guard(process_bytes - retained <= 16 * 2**30, process_guard, report)
+        guard(allocated - retained <= 4 * 2**30, allocation_guard, report)
+        guard(retained <= allocated, 'STATIC_RESIDENCY_ACCOUNTING', report)
         guard(
             process_bytes + rollout_budget + margin <= report['total_bytes'],
             'ACTOR_ROLLOUT_CAPACITY_BUDGET',
@@ -90,18 +129,34 @@ def record(engine, phase):
 
 def extra_storage(engine, device):
     """Move non-DDP buffers/attributes too; frozen native codes stay native."""
+    attributes = tuple(getattr(getattr(engine, 'engine_config', None),
+                               'exclusive_resident_tensor_attributes', ()))
+    previous = getattr(engine, '_exclusive_static_policy', attributes)
+    if previous != attributes:
+        raise RuntimeError('Static Tensor retention policy changed during an engine lifetime')
+    engine._exclusive_static_policy = attributes
+    retained_static_storage(engine)
     if device == 'cpu':
         paths = list(getattr(engine, '_exclusive_extra_storage', ()))
+        retained = []
         for module in engine.module.modules():
+            if any(name in module._parameters or name in module._buffers for name in attributes):
+                raise ValueError('Static retention only supports non-parameter, non-buffer Tensor attributes')
             for name, value in list(module._buffers.items()):
                 if value is not None and value.is_cuda:
                     paths.append((module, name, True))
                     module._buffers[name] = value.to('cpu')
             for name, value in list(vars(module).items()):
                 if isinstance(value, torch.Tensor) and value.is_cuda:
+                    if name in attributes:
+                        if value.requires_grad:
+                            raise ValueError('A retained immutable Tensor must not require gradients: ' + name)
+                        retained.append((module, name, value, _tensor_version(value)))
+                        continue
                     paths.append((module, name, False))
                     setattr(module, name, value.to('cpu'))
         engine._exclusive_extra_storage = paths
+        engine._exclusive_retained_static = retained
     else:
         for module, name, buffer in getattr(engine, '_exclusive_extra_storage', ()):
             if buffer:
@@ -109,6 +164,7 @@ def extra_storage(engine, device):
             else:
                 setattr(module, name, getattr(module, name).to(device))
         engine._exclusive_extra_storage = []
+    retained_static_storage(engine)
 
 
 def clear_deployment_scratch(engine):

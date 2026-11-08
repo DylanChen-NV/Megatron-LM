@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,12 +37,25 @@ class MegatronLiteEngineConfig(EngineConfig):
     router_replay_mode: str = "disabled"
     grad_offload: bool = False
     exclusive_rollout: bool = False
+    # Model-declared immutable non-parameter Tensor caches only. No default
+    # retention; numerical/parameter offload behavior is otherwise unchanged.
+    exclusive_resident_tensor_attributes: list[str] = field(default_factory=list)
     load_hf_weights: bool = True
     verify_rollout_logprob: bool = False
     impl_cfg: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        attributes = self.exclusive_resident_tensor_attributes
+        if isinstance(attributes, str) or not isinstance(attributes, Sequence):
+            raise TypeError('exclusive_resident_tensor_attributes must be a sequence of attribute names')
+        if any(not isinstance(name, str) or not name.isidentifier() for name in attributes):
+            raise ValueError('Resident Tensor attributes must be valid single attribute names')
+        if len(set(attributes)) != len(attributes):
+            raise ValueError('Resident Tensor attributes must not be duplicated')
+        if attributes and not self.exclusive_rollout:
+            raise ValueError('Static Tensor retention requires exclusive_rollout')
+        object.__setattr__(self, 'exclusive_resident_tensor_attributes', list(attributes))
         if self.strategy != "mlite":
             raise ValueError(
                 f"MegatronLiteEngineConfig expects strategy='mlite', got {self.strategy!r}"
