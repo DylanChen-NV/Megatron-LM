@@ -2063,25 +2063,16 @@ def apply_runtime_patches() -> None:
     _trace_runtime_patch("07.transformers_rope_ignore_keys", result)
     result = _patch_transformers_apply_chat_template_return_dict()
     _trace_runtime_patch("07b.transformers_apply_chat_template_return_dict", result)
-    result = _patch_bucketed_weight_sender()
-    _trace_runtime_patch("08.bucketed_weight_sender", result)
-    result = _patch_sender_rpc_failure()
-    _trace_runtime_patch("08a.sender_rpc_failure", result)
+    # Sender selection is a rollout configuration field; receiver RPC failures
+    # propagate through VERL's native sender constructor. No import observer.
     result = _patch_verl_dsv4_mxfp4_check()
     _trace_runtime_patch("08b.verl_dsv4_mxfp4_check", result)
     result = _patch_verl_dsv4_native_layerwise_reload()
     _trace_runtime_patch("08c.verl_dsv4_native_layerwise_reload", result)
     result = _patch_verl_dsv41_layerwise_reload()
     _trace_runtime_patch("08d.verl_dsv41_layerwise_reload", result)
-    if _vllm_importable():
-        from verl_mlite.rollout.ds41_lora import install
-
-        _trace_runtime_patch('08d1.ds41_adapter_reload', install())
-        from verl_mlite.rollout.weights_image import install as install_weights_image
-
-        _trace_runtime_patch('08d2.ds41_weights_image', install_weights_image())
-    result = _patch_vllm_rollout_sleep_level()
-    _trace_runtime_patch("08e.vllm_rollout_sleep_level", result)
+    # Adapter publication/weights-image/sleep are explicit config-selected
+    # MLite server interfaces. Never replace global VERL classes here.
     result = _patch_verl_vllm_headless_api_server_count()
     _trace_runtime_patch("08f.headless_api_server_count", result)
     result = _patch_vllm_sleep_level2_retention()

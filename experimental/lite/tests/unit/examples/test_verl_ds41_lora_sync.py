@@ -171,6 +171,7 @@ def test_real_engine_method_selects_only_shared_lora_export():
         is_param_offload_enabled=False,
         _initial_sync_cache_cleared=True,
         _resolve_model_name=lambda: 'deepseek_v41',
+        _merged_lora_policies=lambda: (),
         engine_config=SimpleNamespace(impl_cfg=dict(lora=CFG)),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(mlite_base_manifest_sha256=BASE)),
         handle=SimpleNamespace(_extras=dict(model_cfg=SimpleNamespace(num_hidden_layers=1))),

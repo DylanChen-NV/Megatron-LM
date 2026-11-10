@@ -66,21 +66,27 @@ def fixture(exclusive=True, adapter=True, host=True):
     return Worker, trace
 
 
-def install(module, cls):
-    workers = ModuleType('verl.workers')
-    workers.engine_workers = SimpleNamespace(ActorRolloutRefWorker=cls)
-    with patch.dict(sys.modules, {'verl.workers': workers}):
-        module.install()
+async def publish(module, worker, global_steps=None):
+    with module.publication(worker.actor.engine,
+            mode=worker.config.rollout.checkpoint_engine.backend,
+            base_sync_done=worker.base_sync_done, layered_summon=worker.layered_summon) as metrics:
+        result = await worker.update_weights(global_steps=global_steps)
+    return result, metrics
 
 
 @pytest.mark.parametrize('enabled', [False, True])
 def test_native_order_and_host_bytes(enabled):
     m = product()
     cls, trace = fixture(exclusive=enabled)
-    install(m, cls)
+    original = cls.update_weights
     assert cls.update_weights._dispatch_marker == 'preserved'
     with patch.object(torch.cuda, 'is_available', return_value=False):
-        assert asyncio.run(cls().update_weights(global_steps=3)) == 3
+        result, metrics = asyncio.run(publish(m, cls(), global_steps=3))
+        assert result == 3
+        if enabled:
+            assert metrics['adapter_payload_bytes'] == 4
+            assert metrics['scope_seconds'] >= metrics['actor_offload_seconds'] >= 0
+    assert cls.update_weights is original
     assert trace == (
         ['export', 'offload', 'wake', 'consume_host', 'native_publish', 'all_ACK']
         if enabled
@@ -103,9 +109,8 @@ def test_invalid_state_stops_before_wake(case):
         cls.actor.engine.is_param_offload_enabled = True
     if case == 'pending':
         cls.actor.engine._exclusive_adapter_snapshot = ('pending', {})
-    install(m, cls)
     with pytest.raises((RuntimeError, ValueError)):
-        asyncio.run(cls().update_weights())
+        asyncio.run(publish(m, cls()))
     assert 'wake' not in trace
 
 
@@ -157,7 +162,6 @@ def test_ddp_onload_preserves_original_host_parameter():
 def test_all_actor_ranks_park_before_shared_server_wake():
     m = product()
     cls, trace = fixture()
-    install(m, cls)
     with (
         patch.object(torch.cuda, 'is_available', return_value=False),
         patch.object(torch.distributed, 'is_initialized', return_value=True),
@@ -165,7 +169,7 @@ def test_all_actor_ranks_park_before_shared_server_wake():
             torch.distributed, 'barrier', side_effect=lambda: trace.append('all_actors_parked')
         ),
     ):
-        asyncio.run(cls().update_weights())
+        asyncio.run(publish(m, cls()))
     assert trace.index('offload') < trace.index('all_actors_parked') < trace.index('wake')
 
 

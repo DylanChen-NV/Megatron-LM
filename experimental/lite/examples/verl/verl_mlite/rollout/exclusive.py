@@ -4,7 +4,10 @@ import gc
 import json
 import os
 import sys
-from functools import wraps
+from collections.abc import Iterator
+from contextlib import contextmanager
+from time import perf_counter
+from typing import Any
 
 import torch
 
@@ -192,29 +195,23 @@ def consume_host_snapshot(engine):
     return None
 
 
-def install():
-    # Engine construction happens after this worker class has been defined.
-    from verl.workers import engine_workers
-
-    cls = engine_workers.ActorRolloutRefWorker
-    original = cls.update_weights
-    if getattr(original, '_mlite_exclusive_actor', False):
+@contextmanager
+def publication(engine: Any, *, mode: str, base_sync_done: bool, layered_summon: bool) -> Iterator[dict[str, float | int]]:
+    """Explicit engine lifecycle; native worker sync and ACK remain authoritative."""
+    measurements = {}
+    started = perf_counter()
+    if not getattr(engine.engine_config, 'exclusive_rollout', False):
+        yield measurements
         return
-
-    @wraps(original)
-    async def update_weights(self, global_steps=None, mode='auto'):
-        engine = self.actor.engine
-        if not getattr(engine.engine_config, 'exclusive_rollout', False):
-            return await original(self, global_steps=global_steps, mode=mode)
-        effective = mode if mode != 'auto' else self.config.rollout.checkpoint_engine.backend
-        if effective != 'naive' or not self.base_sync_done:
+    try:
+        if mode != 'naive' or not base_sync_done:
             raise ValueError('Exclusive actor requires native colocated adapter-only sync')
         if engine.is_param_offload_enabled:
             raise ValueError('Exclusive actor uses explicit boundaries, not auto param_offload')
         if getattr(engine, '_exclusive_adapter_snapshot', None) is not None:
             raise RuntimeError('Unconsumed exclusive adapter snapshot')
         weights, peft = engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=layered_summon, base_sync_done=True
         )
         if peft is None:
             raise ValueError('Exclusive actor supports adapter-only publication')
@@ -222,7 +219,10 @@ def install():
         if not owned or any(value.device.type != 'cpu' for _, value in owned):
             raise ValueError('Adapter snapshot must own host storage before actor offload')
         engine._exclusive_adapter_snapshot = (owned, peft)
+        measurements['adapter_export_snapshot_seconds'] = perf_counter() - started
+        measurements['adapter_payload_bytes'] = sum(value.numel() * value.element_size() for _, value in owned)
         try:
+            offload_started = perf_counter()
             record(engine, 'actor_before_offload')
             engine.to('cpu', model=True, optimizer=True, grad=True)
             engine._exclusive_actor_offloaded = True
@@ -231,15 +231,17 @@ def install():
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
             record(engine, 'before_rollout_wake')
+            measurements['actor_offload_seconds'] = perf_counter() - offload_started
             # One server wake restores all DEP workers. Every actor rank
             # must be parked before the first caller wakes that shared server.
+            barrier_started = perf_counter()
             if torch.distributed.is_initialized():
                 torch.distributed.barrier()
-            # Original native RPC order/IPC/ACK remains authoritative. Its
-            # get_per_tensor_param consumes the host snapshot without onload.
-            return await original(self, global_steps=global_steps, mode=mode)
+            measurements['actor_park_barrier_seconds'] = perf_counter() - barrier_started
+            # VERL invokes its native sync inside this context; the export
+            # consumes the host snapshot without onloading actor parameters.
+            yield measurements
         finally:
             engine._exclusive_adapter_snapshot = None
-
-    update_weights._mlite_exclusive_actor = True
-    cls.update_weights = update_weights
+    finally:
+        measurements['scope_seconds'] = perf_counter() - started

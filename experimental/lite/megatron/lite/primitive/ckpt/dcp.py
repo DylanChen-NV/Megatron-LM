@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import random
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +107,7 @@ def save_training_checkpoint(
     save_rng: bool = True,
     save_model: bool = True,
     save_optimizer: bool = True,
+    model_state_filter: Callable[[dict], dict] | None = None,
 ) -> None:
     """Save training checkpoint using DTensor + DCP for automatic resharding."""
     if path is None and isinstance(step, str):
@@ -118,18 +119,23 @@ def save_training_checkpoint(
     if use_dcp is None:
         use_dcp = True
     if not use_dcp:
+        if model_state_filter is not None:
+            raise NotImplementedError('Model-state filtering requires native dist_opt checkpointing')
         _save_local_training_checkpoint(model, optimizer, step, path, save_rng=save_rng)
         return
     if _supports_dist_opt_distckpt(model, optimizer):
         ckpt_path = os.path.join(path, f"step_{step}")
         os.makedirs(ckpt_path, exist_ok=True)
         _save_dist_opt_checkpoint(
-            model, optimizer, step, ckpt_path, save_model=save_model, save_optimizer=save_optimizer
+            model, optimizer, step, ckpt_path, save_model=save_model, save_optimizer=save_optimizer,
+            model_state_filter=model_state_filter,
         )
         if save_rng:
             _save_rng_sidecar(ckpt_path)
         log_rank0(f"Saved dist_opt checkpoint at step {step} to {ckpt_path}")
         return
+    if model_state_filter is not None:
+        raise NotImplementedError('Model-state filtering requires native dist_opt checkpointing')
     if config is None or ps is None:
         raise ValueError("DCP checkpointing requires config and ParallelState.")
     if not isinstance(model, nn.Module):
@@ -176,11 +182,14 @@ def load_training_checkpoint(
     load_parameter_state_update_legacy_format: bool = False,
     load_model: bool = True,
     load_optimizer: bool = True,
+    model_state_filter: Callable[[dict], dict] | None = None,
 ) -> int:
     """Load training checkpoint with automatic resharding across different parallel configs."""
     if use_dcp is None:
         use_dcp = True
     if not use_dcp:
+        if model_state_filter is not None:
+            raise NotImplementedError('Model-state filtering requires native dist_opt checkpointing')
         return _load_local_training_checkpoint(
             model,
             optimizer,
@@ -191,12 +200,15 @@ def load_training_checkpoint(
     ckpt_path = _resolve_step_checkpoint_path(path)
     if _supports_dist_opt_distckpt(model, optimizer):
         step = _load_dist_opt_checkpoint(
-            model, optimizer, ckpt_path, load_model=load_model, load_optimizer=load_optimizer
+            model, optimizer, ckpt_path, load_model=load_model, load_optimizer=load_optimizer,
+            model_state_filter=model_state_filter,
         )
         if load_rng:
             _load_rng_sidecar(ckpt_path)
         log_rank0(f"Loaded dist_opt checkpoint from {path} at step {step}")
         return step
+    if model_state_filter is not None:
+        raise NotImplementedError('Model-state filtering requires native dist_opt checkpointing')
     if config is None or ps is None:
         raise ValueError("DCP checkpointing requires config and ParallelState.")
     if not isinstance(model, nn.Module):
@@ -272,11 +284,13 @@ def _save_dist_opt_checkpoint(
     *,
     save_model: bool,
     save_optimizer: bool,
+    model_state_filter=None,
 ) -> None:
     from megatron.lite.primitive.ckpt.distckpt import save_dist_opt_checkpoint
 
     save_dist_opt_checkpoint(
-        model, optimizer, step, path, save_model=save_model, save_optimizer=save_optimizer
+        model, optimizer, step, path, save_model=save_model, save_optimizer=save_optimizer,
+        model_state_filter=model_state_filter,
     )
 
 
@@ -287,11 +301,13 @@ def _load_dist_opt_checkpoint(
     *,
     load_model: bool,
     load_optimizer: bool,
+    model_state_filter=None,
 ) -> int:
     from megatron.lite.primitive.ckpt.distckpt import load_dist_opt_checkpoint
 
     return load_dist_opt_checkpoint(
-        model, optimizer, path, load_model=load_model, load_optimizer=load_optimizer
+        model, optimizer, path, load_model=load_model, load_optimizer=load_optimizer,
+        model_state_filter=model_state_filter,
     )
 
 

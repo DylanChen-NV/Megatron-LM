@@ -2,8 +2,8 @@
 """Independent actual-forward FP32 LP check, without changing old-LP or loss."""
 from contextlib import contextmanager
 from contextvars import ContextVar
-import torch
 
+import torch
 
 _FORWARD_AUDIT = ContextVar('mlite_actual_forward_lp_audit', default=False)
 
@@ -22,6 +22,21 @@ def forward_audit_scope(enabled):
 
 def forward_audit_enabled():
     return _FORWARD_AUDIT.get()
+
+
+def accumulate_actor_old(acc: torch.Tensor, observed: torch.Tensor, old: torch.Tensor, mask: torch.Tensor) -> None:
+    """Record actual actor vs independent old LP; do not alter loss or gradients."""
+    if observed.shape != old.shape or observed.shape != mask.shape:
+        raise ValueError('Actor/old LP or response mask shape mismatch')
+    if observed.dtype != torch.float32 or old.dtype != torch.float32:
+        raise ValueError('Actor/old LP audit requires native FP32 values')
+    with torch.no_grad():
+        m = mask.bool()
+        a, b = observed.detach().contiguous(), old.detach().contiguous()
+        acc[0] += ((a.view(torch.int32) != b.view(torch.int32)) & m).sum()
+        acc[1] += ((~torch.isfinite(a) | ~torch.isfinite(b)) & m).sum()
+        acc[2] += ((mask != 0) & (mask != 1)).sum()
+        acc[3] += m.sum()
 
 
 def _rows(value, name):

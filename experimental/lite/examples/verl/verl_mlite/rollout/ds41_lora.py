@@ -3,6 +3,7 @@
 import hashlib
 import json
 from functools import wraps
+from time import perf_counter
 
 import torch
 
@@ -106,7 +107,10 @@ def prepare_adapter_sync(weights, cfg, num_layers, version, base_manifest_sha256
         _mlite_ds41=dict(manifest=manifest, sha256=_sha(manifest)),
     )
     if merged_config is not None:
-        from megatron.lite.model.deepseek_v41.vllm.merge_config import canonical_scale, normalize_merge_config
+        from megatron.lite.model.deepseek_v41.vllm.merge_config import (
+            canonical_scale,
+            normalize_merge_config,
+        )
 
         merged = normalize_merge_config(merged_config)
         if merged.enabled:
@@ -124,6 +128,7 @@ def prepare_adapter_sync(weights, cfg, num_layers, version, base_manifest_sha256
 def receive_adapter(receiver, model_runner, config):
     from vllm.lora.request import LoRARequest
 
+    started = perf_counter()
     tensors, terminal, errors = {}, False, []
 
     def consume(weights, is_last):
@@ -147,6 +152,7 @@ def receive_adapter(receiver, model_runner, config):
         terminal = bool(is_last)
 
     receiver.receive_weights(on_bucket_received=consume)
+    drained = perf_counter()
     # Drain the existing transport before rejecting metadata: an early exception
     # would strand the sender waiting for a bucket handshake.
     if errors:
@@ -167,10 +173,19 @@ def receive_adapter(receiver, model_runner, config):
         raise ValueError('Adapter policy versions must advance once per publication')
     if not terminal or _entries(tensors) != manifest['tensors']:
         raise ValueError('Partial or corrupt adapter publication')
+    verified = perf_counter()
+    transport_measurement = dict(
+        receiver_drain_snapshot_seconds=drained - started,
+        receiver_manifest_verify_seconds=verified - drained,
+        payload_bytes=sum(entry['bytes'] for entry in manifest['tensors']),
+        tensors=len(tensors),
+    )
     if config.get('_mlite_merged', {}).get('enabled'):
         from megatron.lite.model.deepseek_v41.vllm.merged_lora.serving import install_merged_adapter
 
         measurement = install_merged_adapter(model_runner, tensors, config, manifest)
+        measurement.update(transport_measurement)
+        measurement['receiver_total_seconds'] = perf_counter() - started
         ack = dict(policy_version=version, manifest_sha256=header['sha256'],
                    base_manifest_sha256=expected_base, mode='merged_native_weights',
                    contract_sha256=config['_mlite_merged']['contract_sha256'],

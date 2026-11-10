@@ -72,6 +72,7 @@ def save_dist_opt_checkpoint(
     *,
     save_model: bool = True,
     save_optimizer: bool = True,
+    model_state_filter: Callable[[dict], dict] | None = None,
 ) -> None:
     """Save model and DistributedOptimizer state through mcore dist_checkpointing."""
 
@@ -82,7 +83,7 @@ def save_dist_opt_checkpoint(
         if callable(getattr(chunk, "start_param_sync", None)):
             chunk.start_param_sync(force_sync=True)
     metadata = _dist_opt_checkpoint_metadata(optimizer)
-    model_sd = _model_sharded_state_dict(model) if save_model or save_optimizer else {}
+    model_sd = _model_sharded_state_dict(model, model_state_filter) if save_model or save_optimizer else {}
     state_dict: dict[str, Any] = {"step": int(step)}
     if save_model:
         state_dict.update(model_sd)
@@ -107,13 +108,14 @@ def load_dist_opt_checkpoint(
     *,
     load_model: bool = True,
     load_optimizer: bool = True,
+    model_state_filter: Callable[[dict], dict] | None = None,
 ) -> int:
     """Load a mcore dist_checkpointing checkpoint into model and DistributedOptimizer."""
 
     metadata = _dist_opt_checkpoint_metadata(
         optimizer, _saved_sharding_type(checkpoint_dir) if load_optimizer else None
     )
-    model_sd = _model_sharded_state_dict(model) if load_model or load_optimizer else {}
+    model_sd = _model_sharded_state_dict(model, model_state_filter) if load_model or load_optimizer else {}
     load_sd: dict[str, Any] = {"step": 0}
     if load_model:
         load_sd.update(model_sd)
@@ -512,12 +514,12 @@ def _shard_dim(placement: Any) -> int | None:
     return None if dim is None else int(dim)
 
 
-def _model_sharded_state_dict(model: nn.Module | Iterable[nn.Module]) -> dict[str, Any]:
+def _model_sharded_state_dict(model: nn.Module | Iterable[nn.Module], state_filter=None) -> dict[str, Any]:
     chunks = _model_chunks(model)
     ps = _chunk_parallel_state(chunks[0]) if chunks else None
     return {
         _model_chunk_key(ps, idx, len(chunks)): _chunk_sharded_state_dict(
-            chunk, _model_chunk_sharded_key_prefix(ps, idx, len(chunks))
+            chunk, _model_chunk_sharded_key_prefix(ps, idx, len(chunks)), state_filter
         )
         for idx, chunk in enumerate(chunks)
     }
@@ -542,8 +544,10 @@ def _model_chunk_sharded_key_prefix(ps: ParallelState | None, idx: int, num_chun
     return f"{_model_chunk_key(ps, idx, num_chunks)}."
 
 
-def _chunk_sharded_state_dict(chunk: nn.Module, sharded_key_prefix: str) -> dict[str, Any]:
+def _chunk_sharded_state_dict(chunk: nn.Module, sharded_key_prefix: str, state_filter=None) -> dict[str, Any]:
     chunk_sd = chunk.sharded_state_dict()  # type: ignore[attr-defined]
+    if state_filter is not None:
+        chunk_sd = state_filter(chunk_sd)
     if not sharded_key_prefix:
         return chunk_sd
     return {

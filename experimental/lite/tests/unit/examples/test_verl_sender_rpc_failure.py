@@ -33,9 +33,9 @@ def test_original_rpc_error_does_not_strand_sender(
     C._patch_transformers_rope_ignore_keys()
     from verl.workers.rollout.vllm_rollout import bucketed_weight_transfer as B
     from verl.workers.rollout.vllm_rollout.vllm_rollout import ServerAdapter
+    from verl_mlite.rollout.weight_sender import MLiteWeightSender
 
-    C._patch_sender_rpc_failure()
-    assert ServerAdapter._execute_method._mlite_rpc_failure
+    assert not getattr(ServerAdapter._execute_method, '_mlite_rpc_failure', False)
 
     ray = ray_runtime
     handle = f'ipc://{tmp_path}/wire.sock'
@@ -83,14 +83,9 @@ def test_original_rpc_error_does_not_strand_sender(
         name='failfast-' + __import__('uuid').uuid4().hex, lifetime='detached'
     ).remote()
     assert ray.get(peer.ready.remote()) == case
-    original_execute = ServerAdapter._execute_method
-    while getattr(original_execute, '_mlite_rpc_failure', False):
-        original_execute = original_execute.__wrapped__
+    Adapter = ServerAdapter
 
-    class Adapter(ServerAdapter):
-        _execute_method = original_execute
-
-    class Sender(B.BucketedWeightSender):
+    class Sender(MLiteWeightSender if prefetch else B.BucketedWeightSender):
         def _init_socket(self):
             super()._init_socket()
             underlying = self.socket
@@ -113,10 +108,6 @@ def test_original_rpc_error_does_not_strand_sender(
             self.socket.recv()
 
     wire = []
-    Sender._mlite_weight_prefetch_patch = False
-    if prefetch:
-        C._install_bucketed_sender_prefetch(Sender)
-    C._install_sender_rpc_failure(Adapter, Sender)
     monkeypatch.setattr(
         B,
         'get_torch_device',
@@ -124,7 +115,7 @@ def test_original_rpc_error_does_not_strand_sender(
     )
     monkeypatch.setattr(B, 'is_support_ipc', lambda: False)
     stopped_at = []
-    original_call = C._RPCFailureSocket._call
+    original_call = B._RPCFailureSocket._call
 
     def observed_call(self, *args, **kwargs):
         try:
@@ -133,12 +124,10 @@ def test_original_rpc_error_does_not_strand_sender(
             stopped_at.append(time.monotonic())
             raise
 
-    monkeypatch.setattr(C._RPCFailureSocket, '_call', observed_call)
+    monkeypatch.setattr(B._RPCFailureSocket, '_call', observed_call)
     adapter = Adapter.__new__(Adapter)
     adapter._has_server = case != 'no_ref'
     adapter.server_handle = peer
-    sender = Sender(handle, bucket_size_mb=1, use_shm=not prefetch)
-    sender._mlite_prefetch_allow_cpu = True
     weights = [('layers.0.x', torch.arange(8, dtype=torch.bfloat16))]
 
     async def run():
@@ -159,6 +148,8 @@ def test_original_rpc_error_does_not_strand_sender(
                 original_error.append(error)
 
         peer_ref.future().add_done_callback(complete)
+        sender = Sender(handle, bucket_size_mb=1, use_shm=not prefetch, receiver_future=ref)
+        sender._mlite_prefetch_allow_cpu = True
         started = time.monotonic()
         if case in ('healthy', 'no_ref'):
             await sender.async_send_weights(iter(weights))
@@ -170,11 +161,11 @@ def test_original_rpc_error_does_not_strand_sender(
                 {k: v for k, v in b.items() if k != '_w10_policy_receipt'} for b in returned
             ]
             if case == 'no_ref':
-                assert C._SENDER_RPC_FAILURE.get() is None
+                assert sender._receiver_failure is None
         else:
             with pytest.raises(ray.exceptions.RayTaskError) as caught:
                 await sender.async_send_weights(iter(weights))
-            failure = C._SENDER_RPC_FAILURE.get()
+            failure = sender._receiver_failure
             assert caught.value is failure[0]
             assert f'original-before-{"connect" if case == "preconnect" else "ack"}' in str(
                 caught.value

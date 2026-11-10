@@ -10,7 +10,7 @@ import weakref
 from contextlib import contextmanager
 from enum import Enum
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ContextManager
 
 import torch
 import torch.distributed as dist
@@ -21,7 +21,7 @@ from verl.utils.device import get_device_id, get_device_name
 from verl.utils.memory_utils import aggressive_empty_cache
 from verl.workers.config import HFModelConfig, OptimizerConfig
 from verl_mlite import qat_export
-from verl_mlite.compat import _patch_bucketed_weight_sender, load_verl_engine_api
+from verl_mlite.compat import load_verl_engine_api
 from verl_mlite.optimizer_memory import prewarm_grad_stats_groups as _prewarm_grad_stats_groups
 from verl_mlite.optimizer_memory import release_inactive_cuda_cache as _release_inactive_cuda_cache
 
@@ -44,8 +44,6 @@ except Exception:  # pragma: no cover - older VERL without Metric
     _VerlMetric = None
 
 from .config import MegatronLiteEngineConfig
-
-_patch_bucketed_weight_sender()
 
 (BaseEngine, BaseEngineCtx, EngineRegistry, postprocess_batch_func, prepare_micro_batches) = (
     load_verl_engine_api()
@@ -283,10 +281,14 @@ class MegatronLiteEngine(BaseEngine):
         self.module = None
         self._mlite_config = None
         self._rank = dist.get_rank() if dist.is_initialized() else 0
-        if getattr(engine_config, "exclusive_rollout", False):
-            from verl_mlite.rollout.exclusive import install
 
-            install()
+    def weight_publication(
+        self, *, mode: str, base_sync_done: bool, layered_summon: bool
+    ) -> ContextManager[dict[str, float | int]]:
+        """Provide actor parking at VERL's explicit colocated publication boundary."""
+        from verl_mlite.rollout.exclusive import publication
+
+        return publication(self, mode=mode, base_sync_done=base_sync_done, layered_summon=layered_summon)
 
     @property
     def is_param_offload_enabled(self) -> bool:
@@ -432,13 +434,22 @@ class MegatronLiteEngine(BaseEngine):
 
         # Megatron drives every forward through the runtime's forward_backward
         # callback; the engine never calls the module directly.
-        return self._forward_backward_batch_with_runtime(
-            data=data,
-            micro_batches=micro_batches,
-            indices=indices,
-            loss_function=loss_function,
-            forward_only=forward_only,
-        )
+        record_old = self.engine_config.record_actor_old_logprob and loss_function is not None and not forward_only
+        self._actor_old_acc = torch.zeros(4, dtype=torch.int64, device=get_device_id()) if record_old else None
+        self._actor_old_microbatches = 0
+        try:
+            result = self._forward_backward_batch_with_runtime(
+                data=data, micro_batches=micro_batches, indices=indices,
+                loss_function=loss_function, forward_only=forward_only,
+            )
+            if self._actor_old_acc is not None and isinstance(result, dict) and "metrics" in result:
+                names = ("mismatch_tokens", "nonfinite_tokens", "nonbinary_mask", "tokens")
+                for name, value in zip(names, self._actor_old_acc.tolist()):
+                    result["metrics"]["ka/actor_old_" + name] = [value]
+                result["metrics"]["ka/actor_num_microbatches"] = [self._actor_old_microbatches]
+            return result
+        finally:
+            self._actor_old_acc = None
 
     def get_per_tensor_param(self, **kwargs):
         self._require_initialized()
@@ -468,7 +479,9 @@ class MegatronLiteEngine(BaseEngine):
                 version = kwargs.get('policy_version', getattr(self, '_ds41_lora_version', -1) + 1)
                 policies = self._merged_lora_policies()
                 if policies:
-                    from megatron.lite.model.deepseek_v41.vllm.merge_config import publication_version
+                    from megatron.lite.model.deepseek_v41.vllm.merge_config import (
+                        publication_version,
+                    )
 
                     version = publication_version([p.epoch.version for p in policies],
                                                   kwargs.get('policy_version'))
@@ -592,6 +605,7 @@ class MegatronLiteEngine(BaseEngine):
 
         os.makedirs(local_path, exist_ok=True)
         placement_fn, expert_classifier = self._checkpoint_hooks()
+        checkpoint_args = self._adapter_checkpoint_args(local_path, saving=True)
         reload_params_for_save = self.is_param_offload_enabled
         if reload_params_for_save:
             self.to(device="cuda", model=True, optimizer=False, grad=False)
@@ -609,6 +623,7 @@ class MegatronLiteEngine(BaseEngine):
                     is_expert=expert_classifier,
                     save_model=save_model,
                     save_optimizer=save_optimizer,
+                    **checkpoint_args,
                 )
             if self.handle._lr_scheduler is not None and self._rank == 0:
                 torch.save(
@@ -633,6 +648,10 @@ class MegatronLiteEngine(BaseEngine):
                     with open(path + '.tmp', 'w') as stream:
                         json.dump(receipt, stream, indent=2)
                     os.replace(path + '.tmp', path)
+            if self.engine_config.checkpoint_adapter_only and self._rank == 0:
+                from verl_mlite.adapter_checkpoint import frozen_identity
+
+                frozen_identity(local_path, self.model_config.hf_config.mlite_base_manifest_sha256, saving=True)
             if dist.is_initialized():
                 dist.barrier()
         finally:
@@ -699,6 +718,7 @@ class MegatronLiteEngine(BaseEngine):
         self._require_initialized()
 
         placement_fn, expert_classifier = self._checkpoint_hooks()
+        checkpoint_args = self._adapter_checkpoint_args(local_path, saving=False)
         policies = self._merged_lora_policies()
         merged_receipt = None
         if policies:
@@ -739,6 +759,7 @@ class MegatronLiteEngine(BaseEngine):
                 is_expert=expert_classifier,
                 load_model=True,
                 load_optimizer=True,
+                **checkpoint_args,
             )
             # Restored parameters invalidate host exports captured before loading.
             self._exclusive_initial_adapter = None
@@ -1137,6 +1158,17 @@ class MegatronLiteEngine(BaseEngine):
                 raw_output=raw_output, runtime_batch=runtime_batch
             )
             raw_output["_verl_model_output"] = model_output
+            old_acc = getattr(self, '_actor_old_acc', None)
+            if old_acc is not None:
+                from verl.workers.utils.padding import no_padding_2_padding
+                from verl_mlite.logprob_audit import accumulate_actor_old
+
+                padded = micro_batch.select('old_log_probs', 'response_mask').to_padded_tensor()
+                accumulate_actor_old(
+                    old_acc, no_padding_2_padding(model_output['log_probs'], micro_batch),
+                    padded['old_log_probs'], padded['response_mask'],
+                )
+                self._actor_old_microbatches += 1
             audit = None
             if verify_rollout:
                 from verl_mlite.logprob_audit import verify_rollout_forward
@@ -1231,6 +1263,15 @@ class MegatronLiteEngine(BaseEngine):
                 "MegatronLiteEngine currently supports scalar temperature only."
             )
         return float(first.float().item())
+
+    def _adapter_checkpoint_args(self, local_path: str, *, saving: bool) -> dict:
+        if not self.engine_config.checkpoint_adapter_only:
+            return {}
+        from verl_mlite.adapter_checkpoint import adapter_state, frozen_identity
+
+        if not saving:
+            frozen_identity(local_path, self.model_config.hf_config.mlite_base_manifest_sha256, saving=False)
+        return dict(model_state_filter=adapter_state)
 
     def _checkpoint_hooks(self):
         proto = self.handle._extras.get("protocol")

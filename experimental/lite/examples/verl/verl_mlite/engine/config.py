@@ -42,6 +42,8 @@ class MegatronLiteEngineConfig(EngineConfig):
     exclusive_resident_tensor_attributes: list[str] = field(default_factory=list)
     load_hf_weights: bool = True
     verify_rollout_logprob: bool = False
+    record_actor_old_logprob: bool = False
+    checkpoint_adapter_only: bool = False
     impl_cfg: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:

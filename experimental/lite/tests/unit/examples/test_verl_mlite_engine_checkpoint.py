@@ -31,6 +31,9 @@ def _single_process_dist(monkeypatch) -> None:
     import verl_mlite.engine.mlite_engine as engine_module
 
     monkeypatch.setattr(engine_module.dist, "is_initialized", lambda: False)
+    # This fixture verifies explicit engine transitions, independent of whether
+    # pytest itself is hosted on a GPU node.
+    monkeypatch.setattr(engine_module, 'aggressive_empty_cache', lambda **kwargs: None)
 
 
 def _optimizer_config() -> SimpleNamespace:
