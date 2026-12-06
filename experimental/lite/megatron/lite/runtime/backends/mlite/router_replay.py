@@ -69,10 +69,10 @@ class RouterReplayDriver:
         self._num_routers = sum(
             attach_router_replay(root, reset=False) for root in self._replay_roots()
         )
-        if self._num_routers == 0:
-            raise RuntimeError("router replay requested but the model has no MoE routers.")
         self._ps = parallel_state_from_model(self._chunks[-1])
         self._compute_pp_layout()
+        if self._pp_total == 0:
+            raise RuntimeError("router replay requested but the model has no MoE routers.")
         if self.action == "record":
             RouterReplay.set_global_router_replay_action(RouterReplayAction.RECORD)
 
@@ -92,6 +92,9 @@ class RouterReplayDriver:
         self._pp_total = sum(values)
 
     def wrap(self, forward_step: Callable) -> Callable:
+        # A stage outside the selected global layer range runs native routing.
+        if self._num_routers == 0:
+            return forward_step
         if self.action == "record":
             return self._wrap_record(forward_step)
         return self._wrap_replay(forward_step)

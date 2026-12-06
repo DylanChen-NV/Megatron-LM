@@ -10,6 +10,8 @@ readable as "it worked".
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from megatron.lite.primitive.modules.router_replay import (
@@ -18,6 +20,30 @@ from megatron.lite.primitive.modules.router_replay import (
 )
 
 pytestmark = pytest.mark.mlite
+
+
+@pytest.mark.parametrize("action", ["record", "replay"])
+def test_stage_outside_selected_layers_keeps_native_forward(monkeypatch, action):
+    from megatron.lite.runtime.backends.mlite.router_replay import RouterReplayDriver
+
+    layer = torch.nn.Identity()
+    handle = SimpleNamespace(_model=layer, _extras={})
+    driver = RouterReplayDriver(handle, action)
+    # A different pipeline stage owns the selected routers.
+    monkeypatch.setattr(driver, "_compute_pp_layout", lambda: setattr(driver, "_pp_total", 2))
+    driver.begin()
+    try:
+        assert driver.wrap(layer) is layer
+    finally:
+        driver.end()
+
+
+def test_empty_model_still_rejects_replay():
+    from megatron.lite.runtime.backends.mlite.router_replay import RouterReplayDriver
+
+    handle = SimpleNamespace(_model=torch.nn.Identity(), _extras={})
+    with pytest.raises(RuntimeError, match="no MoE routers"):
+        RouterReplayDriver(handle, "replay").begin()
 
 
 def _fresh(n: int = 2) -> list[RouterReplay]:
